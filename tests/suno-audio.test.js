@@ -335,6 +335,48 @@ test('resolveSunoAudioBytes unwraps and decrypts a full rights round trip', asyn
   });
 });
 
+test('resolveSunoAudioBytes starts the media transfer before the license resolves', async () => {
+  // The license gates decryption, not the download, so both requests are issued
+  // together. A serial implementation would push 'rights' first and pay a whole
+  // round trip before the first media byte arrives.
+  const secret = 'the-bearer';
+  const wrapKey = await gcmKeyForWrapping(secret);
+  const contentId = 'clip-par';
+  const aad = new TextEncoder().encode(contentId);
+  const gcmIv = unhex('aabbccddeeff001122334455');
+
+  const wrap = async (raw) => {
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: gcmIv, additionalData: aad }, wrapKey, raw
+    ));
+    return btoa(String.fromCharCode(...[...gcmIv, ...ct]));
+  };
+
+  const rawKey = unhex(KEY_HEX);
+  const rawIv = unhex(IV_HEX).slice(0, 12);
+  const rights = { key: await wrap(rawKey), iv: await wrap(rawIv) };
+
+  const plaintext = plaintextOf(64, 9);
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-CTR', counter: asCounter(rawIv), length: 128 }, await ctrEncryptKey(), plaintext
+  );
+
+  const order = [];
+  await withFetch(async (url) => {
+    if (String(url).includes('/api/mango/rights')) {
+      order.push('rights');
+      assert.deepEqual(order, ['media', 'rights'],
+        'the media fetch must be issued before the license request is awaited');
+      return jsonResponse(rights);
+    }
+    order.push('media');
+    return { ok: true, status: 200, arrayBuffer: async () => ciphertext };
+  }, async () => {
+    const out = await resolveSunoAudioBytes(contentId, 'https://cdn/enc.m4a', secret);
+    assert.equal(hex(out), hex(plaintext));
+  });
+});
+
 test('resolveSunoAudioBytes re-resolves a forbidden URL through the feed', async () => {
   let fedLookups = 0;
   const result = await withFetch(async () => {

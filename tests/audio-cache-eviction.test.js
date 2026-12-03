@@ -407,8 +407,15 @@ test('downloader wires the autoCached flag through every write path', () => {
   );
   assert.match(
     source,
-    /async function resolveEncryptedAudioBlob\(song, \{ autoCached = false \}/,
+    /function resolveEncryptedAudioBlob\(song, \{ autoCached = false \}/,
     'the encrypted path must accept autoCached'
+  );
+  // The encrypted path writes once, fire-and-forget, using the flag accumulated
+  // across every caller that joined the in-flight resolve.
+  assert.match(
+    source,
+    /void saveAudioBlobToIDB\(song\.id, blob, \{ autoCached: entry\.autoCached \}\)/,
+    'the encrypted write must forward the accumulated autoCached flag'
   );
   assert.match(
     source,

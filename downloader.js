@@ -581,6 +581,59 @@
         return merged;
     }
 
+    // Picks the unencrypted progressive asset (mp3/m4a) Suno advertises next to
+    // the encrypted entry. The browser streams such a URL natively, so playback
+    // starts after the first buffer instead of waiting for the whole clip to
+    // download + decrypt. Entries with `encoding` are the encrypted asset and
+    // must never reach the audio element; MCP passes raw clip objects through,
+    // so this filter cannot rely on the normalizers having run.
+    function pickProgressiveMediaEntry(mediaUrls, format) {
+        const requested = String(format || '').trim().toLowerCase();
+        if (!Array.isArray(mediaUrls) || mediaUrls.length === 0) return null;
+
+        const progressive = mediaUrls.filter(entry =>
+            entry && typeof entry.url === 'string' && entry.url && !entry.encoding && !isSunoDecoyUrl(entry.url)
+        );
+        if (progressive.length === 0) return null;
+
+        const matchesFormat = (entry) => {
+            const type = String(entry.content_type || '').toLowerCase();
+            const url = entry.url.toLowerCase().split('?')[0];
+            if (requested === 'mp3') return type.includes('mp3') || type.includes('mpeg') || url.endsWith('.mp3');
+            if (requested === 'm4a') return type.includes('m4a') || type.includes('mp4') || url.endsWith('.m4a');
+            if (requested === 'wav') return type.includes('wav') || url.endsWith('.wav');
+            return false;
+        };
+
+        if (requested) {
+            const exact = progressive.find(matchesFormat);
+            if (exact) return exact;
+        }
+
+        // Any playable progressive asset still beats the licensed decrypt path,
+        // even when its container differs from the download-format preference.
+        return progressive.find(entry => {
+            const type = String(entry.content_type || '').toLowerCase();
+            const url = entry.url.toLowerCase().split('?')[0];
+            return type.includes('audio') || type.includes('m4a') || type.includes('mp4') || type.includes('mp3')
+                || url.endsWith('.m4a') || url.endsWith('.mp3') || url.endsWith('.wav');
+        }) || null;
+    }
+
+    // Library records only ever carry *unencoded* media_urls: normalizeLibraryClip
+    // stores the output of extractProgressiveMediaUrlsFromClip, which drops every
+    // entry with `encoding`. Suno currently advertises only the encrypted
+    // m4a-opus asset, so in practice this returns null and the licensed decrypt
+    // path runs — verified 2026-12-03 (a 64-byte ranged probe of the CDN file is
+    // AES ciphertext, and the decrypted payload is a plain non-fragmented MP4).
+    // Do NOT add a feed lookup here: the feed has no unencrypted asset to offer,
+    // so that round trip only delays first sound.
+    function getProgressivePlaybackUrl(song, format) {
+        const entries = Array.isArray(song?.media_urls) ? song.media_urls : [];
+        const entry = pickProgressiveMediaEntry(entries, format);
+        return entry?.url ? String(entry.url) : null;
+    }
+
     function extractSongIdFromClipItem(rawClip) {
         const candidates = [
             rawClip?.clip?.id,
@@ -2383,24 +2436,48 @@
         return !!url && /forbidden/i.test(String(url));
     }
 
-    async function resolveEncryptedAudioBlob(song, { autoCached = false } = {}) {
-        const response = await sendMessageWithRetry({
-            action: 'resolve_suno_audio',
-            clipId: song.id,
-            encryptedUrl: song.audio_url
-        });
-        if (!response?.ok || !response.data) {
-            throw new Error(response?.error || 'Failed to resolve encrypted audio');
+    // One in-flight resolve per song. A play and the auto-cache writer both ask
+    // for the same clip; without this map they race two full downloads + two
+    // decrypts of the same 2.5 MB file and halve each other's bandwidth.
+    const encryptedAudioResolves = new Map(); // songId → { promise, autoCached }
+
+    function resolveEncryptedAudioBlob(song, { autoCached = false } = {}) {
+        const songId = song?.id;
+        const existing = songId ? encryptedAudioResolves.get(songId) : null;
+        if (existing) {
+            // The blob is written to IDB once; if any caller wanted it to survive
+            // the 7-day sweep, the shared record must carry the tag.
+            existing.autoCached = existing.autoCached || autoCached === true;
+            return existing.promise;
         }
-        // Background transports binary as base64 (Chrome messaging is JSON).
-        const bytes = typeof response.data === 'string' ? base64ToBytes(response.data) : response.data;
-        const blob = new Blob([bytes], { type: 'audio/mp4' });
-        try {
-            await saveAudioBlobToIDB(song.id, blob, { autoCached });
-        } catch (e) {
-            // caching failure is non-fatal for playback
-        }
-        return blob;
+
+        const entry = { autoCached: autoCached === true, promise: null };
+        if (songId) encryptedAudioResolves.set(songId, entry);
+
+        entry.promise = (async () => {
+            try {
+                const response = await sendMessageWithRetry({
+                    action: 'resolve_suno_audio',
+                    clipId: song.id,
+                    encryptedUrl: song.audio_url
+                });
+                if (!response?.ok || !response.data) {
+                    throw new Error(response?.error || 'Failed to resolve encrypted audio');
+                }
+                // Background transports binary as base64 (Chrome messaging is JSON).
+                const bytes = typeof response.data === 'string' ? base64ToBytes(response.data) : response.data;
+                const blob = new Blob([bytes], { type: 'audio/mp4' });
+                // Fire-and-forget: the 2.5 MB IDB write is not on the path to
+                // first sound. `entry.autoCached` has absorbed every caller that
+                // joined while the download was in flight.
+                void saveAudioBlobToIDB(song.id, blob, { autoCached: entry.autoCached });
+                return blob;
+            } finally {
+                if (songId) encryptedAudioResolves.delete(songId);
+            }
+        })();
+
+        return entry.promise;
     }
 
     function markSongPlayed(songId) {
@@ -2553,22 +2630,39 @@
             } catch (e) {
                 console.warn('[Downloader] Cached audio read failed, falling back to stream:', e?.message || e);
             }
+            // Which source the element is on, so the error handler knows what to
+            // try next: 'progressive' → decrypt, 'blob' → raw URL.
+            let playbackSourceKind = 'plain';
             if (cachedBlob) {
+                playbackSourceKind = 'blob';
                 currentBlobUrl = URL.createObjectURL(cachedBlob);
                 audioElement.src = currentBlobUrl;
             } else if (song.audio_encrypted || isSunoDecoyUrl(song.audio_url) || !song.audio_url) {
-                // Suno encrypts clip audio (m4a-opus). Fetch the license, decrypt
-                // in the background, cache the result, then play the blob. Also
-                // handles older cached songs whose audio_url is still the
-                // /api/forbidden decoy (re-fetched in the background).
-                try {
-                    const blob = await resolveEncryptedAudioBlob(song);
-                    currentBlobUrl = URL.createObjectURL(blob);
-                    audioElement.src = currentBlobUrl;
-                } catch (e) {
-                    console.error('[Downloader] Encrypted audio resolve failed:', e?.message || String(e));
-                    const desiredFormat = getSelectedFormat();
-                    audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
+                // Prefer an unencoded progressive asset when the record has one: a
+                // plain <audio> element streams it natively. Suno does not publish
+                // one today (see getProgressivePlaybackUrl), so this normally falls
+                // through to the licensed path.
+                const desiredFormat = getSelectedFormat();
+                const progressiveUrl = getProgressivePlaybackUrl(song, desiredFormat);
+
+                if (progressiveUrl) {
+                    playbackSourceKind = 'progressive';
+                    audioElement.src = progressiveUrl;
+                } else {
+                    // Suno encrypts clip audio (m4a-opus). Fetch the license, decrypt
+                    // in the background, cache the result, then play the blob. Also
+                    // handles older cached songs whose audio_url is still the
+                    // /api/forbidden decoy (re-fetched in the background).
+                    try {
+                        const blob = await resolveEncryptedAudioBlob(song);
+                        playbackSourceKind = 'blob';
+                        currentBlobUrl = URL.createObjectURL(blob);
+                        audioElement.src = currentBlobUrl;
+                    } catch (e) {
+                        console.error('[Downloader] Encrypted audio resolve failed:', e?.message || String(e));
+                        playbackSourceKind = 'raw';
+                        audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
+                    }
                 }
             } else {
                 const desiredFormat = getSelectedFormat();
@@ -2584,14 +2678,57 @@
             }
 
             const currentSongIdForError = song.id;
+            // {once:true} only self-removes when an error actually fires, so each
+            // source swap re-arms the handler for the next stage of the fallback.
+            const rearmAudioErrorHandler = () => {
+                if (activeAudioErrorHandler) {
+                    audioElement.removeEventListener('error', activeAudioErrorHandler);
+                }
+                activeAudioErrorHandler = onErrorHandler;
+                audioElement.addEventListener('error', onErrorHandler, { once: true });
+            };
             const onErrorHandler = () => {
                 if (currentPlayingSongId !== currentSongIdForError) return;
 
+                // A progressive stream can fail on an expired URL or a CDN
+                // rejection. There is nothing to refresh (the feed advertises
+                // only the encrypted asset), so go straight to the licensed
+                // decrypt path — never to the /api/forbidden decoy.
+                if (playbackSourceKind === 'progressive') {
+                    playbackSourceKind = 'retrying';
+                    (async () => {
+                        if (currentPlayingSongId !== currentSongIdForError) return;
+                        try {
+                            console.log('[Downloader] Progressive stream failed, falling back to licensed resolve');
+                            const blob = await resolveEncryptedAudioBlob(song);
+                            if (currentPlayingSongId !== currentSongIdForError) return;
+                            const prevBlob = currentBlobUrl;
+                            playbackSourceKind = 'blob';
+                            currentBlobUrl = URL.createObjectURL(blob);
+                            if (prevBlob) {
+                                URL.revokeObjectURL(prevBlob);
+                            }
+                            audioElement.src = currentBlobUrl;
+                            rearmAudioErrorHandler();
+                            audioElement.load();
+                            await audioElement.play();
+                        } catch (e) {
+                            console.error('[Downloader] Licensed resolve fallback failed:', e?.message || String(e));
+                            if (currentPlayingSongId === currentSongIdForError) {
+                                setPlaybackState('paused');
+                            }
+                        }
+                    })();
+                    return;
+                }
+
                 // Suno's CDN rejects synthesized format rewrites, so fall back to
                 // the raw audio URL the API actually served (never re-rewrite).
+                // A /api/forbidden decoy is not a source — playing it can only fail.
                 const rawUrl = song.audio_url;
-                if (rawUrl && rawUrl !== audioElement.src) {
+                if (rawUrl && rawUrl !== audioElement.src && !isSunoDecoyUrl(rawUrl)) {
                     console.log('[Downloader] Playback failed, falling back to raw Suno URL:', rawUrl);
+                    playbackSourceKind = 'raw';
                     audioElement.src = rawUrl;
                     audioElement.load();
                     audioElement.play().catch(e => {
@@ -2604,11 +2741,7 @@
                     setPlaybackState('paused');
                 }
             };
-            if (activeAudioErrorHandler) {
-                audioElement.removeEventListener('error', activeAudioErrorHandler);
-            }
-            activeAudioErrorHandler = onErrorHandler;
-            audioElement.addEventListener('error', onErrorHandler, { once: true });
+            rearmAudioErrorHandler();
 
             audioElement.load();
             audioElement.play().catch(e => {
