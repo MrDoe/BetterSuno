@@ -146,9 +146,6 @@
                   <label class="checkbox-label" title="M4A stream from Suno. Unlimited — no download credit used.">
                     <input type="radio" name="format" id="formatM4a" value="m4a" checked />M4A
                   </label>
-                  <label class="checkbox-label" title="Direct CDN MP3 when Suno advertises one. Unlimited — no download credit used.">
-                    <input type="radio" name="format" id="formatMp3" value="mp3" />MP3
-                  </label>
                   <label class="checkbox-label" title="Rendered from the stream in your browser. No download credit used; quality is limited to the stream, not the lossless master.">
                     <input type="radio" name="format" id="formatWav" value="wav" />WAV (local)
                   </label>

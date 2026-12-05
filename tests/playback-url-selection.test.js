@@ -124,6 +124,20 @@ test('prefers the format-matching progressive entry', () => {
   };
 
   assert.equal(getProgressivePlaybackUrl(song, 'm4a'), 'https://cdn.example/clip.m4a');
+});
+
+test('an unknown format (e.g. a stale mp3 preference) still streams any playable asset', () => {
+  const { getProgressivePlaybackUrl } = loadPlaybackUrlHelpers();
+  const song = {
+    media_urls: [
+      { url: 'https://cdn.example/clip.mp3', content_type: 'audio/mpeg' },
+      { url: 'https://cdn.example/clip.m4a', content_type: 'audio/mp4' }
+    ]
+  };
+
+  // MP3 was removed from the download UI on 2026-12-06 (Suno never advertises
+  // an MP3 asset), but a stale 'mp3' preference must still stream something
+  // playable via the any-playable fallback rather than the decrypt path.
   assert.equal(getProgressivePlaybackUrl(song, 'mp3'), 'https://cdn.example/clip.mp3');
 });
 

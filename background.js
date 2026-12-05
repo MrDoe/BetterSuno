@@ -4489,7 +4489,6 @@ function pickProgressiveMediaEntry(mediaUrls, format) {
   const matches = (entry) => {
     const type = String(entry?.content_type || '').toLowerCase();
     const url = String(entry?.url || '').toLowerCase().split('?')[0];
-    if (requested === 'mp3') return type.includes('mp3') || url.endsWith('.mp3');
     if (requested === 'm4a') return type.includes('m4a') || type.includes('mp4') || url.endsWith('.m4a');
     if (requested === 'wav') return type.includes('wav') || url.endsWith('.wav');
     return false;
@@ -5857,7 +5856,7 @@ async function downloadViaInject(url, filename) {
 
   const payload = await fetchDownloadPayload(url);
   // Same verification as the desktop fallback in downloadSelectedSongs:
-  // the requested container (m4a/mp3) is only a hint — name the file
+  // the requested container (m4a/wav) is only a hint — name the file
   // after the content Suno actually served. Also repairs double
   // extensions ("song.m4a.mp4") that browser download managers append
   // from a blob's MIME type.
@@ -6081,7 +6080,7 @@ async function downloadSelectedSongs(folderName, songs, format = 'm4a', jobId = 
     return true;
   }
 
-  // Resolves how to obtain one song's audio. Stream formats (m4a/mp3) prefer
+  // Resolves how to obtain one song's audio. Stream formats (m4a) prefer
   // Suno's unencrypted progressive assets and fall back to the encrypted stream
   // — both are unlimited and never touch the metered download endpoint.
   // `wav` renders locally from the stream (no credit); `wav_credit` asks Suno
@@ -6120,7 +6119,7 @@ async function downloadSelectedSongs(folderName, songs, format = 'm4a', jobId = 
 
     const localWavFromStream = async () => {
       const entries = await progressiveEntries();
-      const entry = pickProgressiveMediaEntry(entries, 'm4a') || pickProgressiveMediaEntry(entries, 'mp3');
+      const entry = pickProgressiveMediaEntry(entries, 'm4a');
       if (entry) {
         const file = await fetchResourceBlob(entry.url, token);
         const sourceExt = inferAudioExtension(entry.url, file.contentType, 'm4a');
@@ -6161,25 +6160,22 @@ async function downloadSelectedSongs(folderName, songs, format = 'm4a', jobId = 
       return await localWavFromStream();
     }
 
-    const container = requested === 'mp3' ? 'mp3' : 'm4a';
-    const entry = pickProgressiveMediaEntry(await progressiveEntries(), container);
+    // Stream downloads are always M4A: Suno advertises only the encrypted
+    // m4a-opus asset, so there is no MP3 container to prefer (the removed
+    // "MP3" option silently saved M4A anyway). A stale 'mp3' format from an
+    // old caller degrades to this same path.
+    const entry = pickProgressiveMediaEntry(await progressiveEntries(), 'm4a');
     if (entry) {
-      return { kind: 'url', url: entry.url, ext: container };
+      return { kind: 'url', url: entry.url, ext: 'm4a' };
     }
 
     if (song.audio_encrypted || /forbidden/i.test(String(song.audio_url || '')) || !song.audio_url) {
       const bytes = await fetchStreamBytes();
-      if (container === 'mp3') {
-        notifyDownloadUi({
-          action: 'log',
-          text: `ℹ️ ${title}: no direct MP3 asset advertised; saving the M4A stream instead.`
-        });
-      }
       return { kind: 'bytes', bytes, ext: 'm4a', mimeType: 'audio/mp4' };
     }
 
     if (song.audio_url) {
-      return { kind: 'url', url: song.audio_url, ext: inferAudioExtension(song.audio_url, '', container) };
+      return { kind: 'url', url: song.audio_url, ext: inferAudioExtension(song.audio_url, '', 'm4a') };
     }
 
     throw new Error('No audio URL available');

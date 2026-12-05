@@ -599,7 +599,6 @@
         const matchesFormat = (entry) => {
             const type = String(entry.content_type || '').toLowerCase();
             const url = entry.url.toLowerCase().split('?')[0];
-            if (requested === 'mp3') return type.includes('mp3') || type.includes('mpeg') || url.endsWith('.mp3');
             if (requested === 'm4a') return type.includes('m4a') || type.includes('mp4') || url.endsWith('.m4a');
             if (requested === 'wav') return type.includes('wav') || url.endsWith('.wav');
             return false;
@@ -3167,7 +3166,6 @@
             const normalized = String(candidate || '').toLowerCase();
             if (requested === 'm4a' && normalized.includes('.m4a')) return candidate;
             if (requested === 'wav' && normalized.includes('.wav')) return candidate;
-            if (requested === 'mp3' && normalized.includes('.mp3')) return candidate;
         }
 
         return song.audio_url;

@@ -4,7 +4,7 @@
 // ("song.m4a.mp4" — Firefox for Android appends the extension it maps
 // from the blob's MIME type, audio/mp4 -> .mp4) is why
 // verifyAudioDownloadFilename exists: the in-page save path must be able
-// to repair or prevent it, and the requested container (m4a/mp3) is only
+// to repair or prevent it, and the requested container (m4a/wav) is only
 // a hint — the filename must follow the content actually served.
 
 import test from 'node:test';
