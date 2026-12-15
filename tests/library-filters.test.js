@@ -232,6 +232,7 @@ function loadSongFilters({ cachedIds = [], playlistSongs = null, isOtherArtist =
   const names = [
     'normalizePlayCount',
     'matchesTriState',
+    'getSongModelKey',
     'matchesModelFilter',
     'matchesSongFilters',
     'filterSongs'
@@ -242,8 +243,15 @@ function loadSongFilters({ cachedIds = [], playlistSongs = null, isOtherArtist =
     'playlistSongs',
     'isSongFromOtherArtist',
     `${declarations}
-     return { matchesSongFilters, filterSongs };`
+     return { matchesModelFilter, matchesSongFilters, filterSongs };`
   )(new Set(cachedIds), playlistSongs, isOtherArtist);
+}
+
+function loadModelLabelHelpers() {
+  const names = ['getSongModelKey', 'getModelVersionLabel'];
+  const declarations = names.map(name => loadFunctionSource(DOWNLOADER_SOURCE, name)).join('\n');
+  return new Function(`${declarations}
+    return { getSongModelKey, getModelVersionLabel };`)();
 }
 
 function filterState(overrides = {}) {
@@ -351,6 +359,91 @@ test('combined filters and search/model still narrow the same list', () => {
   assert.equal(matchesSongFilters({ ...match, is_public: true }, state), false);
   assert.equal(matchesSongFilters({ ...match, title: 'Beta' }, state), false);
   assert.equal(matchesSongFilters({ ...match, major_model_version: 'v4' }, state), false);
+});
+
+test('the Model filter distinguishes V6.1, Studio, Speech, V4.5+ and the V6 variants', () => {
+  const { matchesModelFilter } = loadSongFilters();
+
+  const cases = [
+    ['v6.1', song({ model_name: 'chirp-junco', major_model_version: 'v6.1' })],
+    ['v6.1-wild', song({ model_name: 'chirp-junco-wild', major_model_version: 'v6.1' })],
+    ['v6.1-wild', song({ model_name: 'chirp-junco-wild', major_model_version: 'v6.1-wild' })],
+    ['studio', song({ model_name: 'chirp-chirp', major_model_version: '', is_studio_export: true })],
+    ['studio', song({ model_name: 'chirp-chirp', major_model_version: '' })],
+    ['speech', song({ model_name: 'chirp-junco', major_model_version: 'v6.1', is_speech: true })],
+    ['v4.5+', song({ model_name: 'chirp-bluejay', major_model_version: 'v4.5' })],
+    ['v6-wild', song({ model_name: 'chirp-hawk', major_model_version: 'v6-wild' })],
+    ['v6-mini', song({ model_name: 'chirp-goose', major_model_version: 'v6-mini' })],
+    ['v4.5', song({ model_name: 'chirp-auk', major_model_version: 'v4.5' })]
+  ];
+
+  for (const [value, entry] of cases) {
+    assert.equal(matchesModelFilter(entry, value), true,
+      `${value} must match ${entry.model_name} (${entry.major_model_version})`);
+  }
+
+  assert.equal(
+    matchesModelFilter(song({ model_name: 'chirp-bluejay', major_model_version: 'v4.5' }), 'v4.5'),
+    false,
+    'V4.5+ must not be counted as plain V4.5'
+  );
+  assert.equal(
+    matchesModelFilter(song({ model_name: 'chirp-junco', major_model_version: 'v6.1' }), 'v6'),
+    false,
+    'V6 keeps the pre-6.1 family'
+  );
+  assert.equal(
+    matchesModelFilter(song({ model_name: 'chirp-hawk', major_model_version: 'v6-wild' }), 'v6'),
+    true,
+    'the broad V6 option still includes V6-Wild and V6-Mini'
+  );
+  assert.equal(
+    matchesModelFilter(song({ is_speech: true, model_name: 'chirp-junco', major_model_version: 'v6.1' }), 'v6.1'),
+    false,
+    'Speech is its own category, not also matched by its base model version'
+  );
+  assert.equal(
+    matchesModelFilter(song({ is_studio_export: true, model_name: 'chirp-chirp', major_model_version: '' }), '__unknown__'),
+    false,
+    'Studio exports are not Unknown just because major_model_version is empty'
+  );
+  assert.equal(
+    matchesModelFilter(song({ model_name: '', major_model_version: '' }), '__unknown__'),
+    true
+  );
+});
+
+test('the Model filter lists the new Suno models', () => {
+  const selectStart = CONTENT_SOURCE.indexOf('<select id="filterModel"');
+  assert.notEqual(selectStart, -1, 'content.js must render the filterModel select');
+  const block = CONTENT_SOURCE.slice(selectStart, CONTENT_SOURCE.indexOf('</select>', selectStart));
+
+  const expected = {
+    'v6.1': 'V6.1',
+    'v6.1-wild': 'V6.1-Wild',
+    studio: 'Studio',
+    'v4.5+': '4.5+',
+    speech: 'Speech',
+    'v6-wild': 'V6-Wild',
+    'v6-mini': 'V6-Mini'
+  };
+  for (const [value, label] of Object.entries(expected)) {
+    assert.ok(block.includes(`<option value="${value}">${label}</option>`),
+      `the Model filter needs the ${label} option (value="${value}")`);
+  }
+});
+
+test('model chips label V6.1, V6.1-Wild, Studio, Speech, V4.5+ and the V6 variants', () => {
+  const { getModelVersionLabel } = loadModelLabelHelpers();
+
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-junco', major_model_version: 'v6.1' }), 'V6.1');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-junco-wild', major_model_version: 'v6.1' }), 'V6.1-WILD');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-chirp', major_model_version: '', is_studio_export: true }), 'STUDIO');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-junco', major_model_version: 'v6.1', is_speech: true }), 'SPEECH');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-bluejay', major_model_version: 'v4.5+' }), 'V4.5+');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-hawk', major_model_version: 'v6-wild' }), 'V6-WILD');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-goose', major_model_version: 'v6-mini' }), 'V6-MINI');
+  assert.equal(getModelVersionLabel({ model_name: 'chirp-hawk', major_model_version: 'v6' }), 'V6');
 });
 
 test('the ownership gate still applies outside playlist view', () => {

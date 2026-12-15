@@ -4364,6 +4364,18 @@ function isStemClip(clip) {
   return false;
 }
 
+function isSpeechClip(clip) {
+  if (!clip || typeof clip !== 'object') return false;
+  const meta = clip.metadata || clip.meta || {};
+  return meta.is_speech === true || meta.type === 'speech';
+}
+
+function isStudioExportClip(clip) {
+  if (!clip || typeof clip !== 'object') return false;
+  const meta = clip.metadata || clip.meta || {};
+  return meta.type === 'studio_export';
+}
+
 function extractLyricsFromClip(clip) {
   if (!clip || typeof clip !== 'object') return null;
 
@@ -4690,6 +4702,8 @@ function normalizeLibraryClip(clip, currentUserId, currentUserIds) {
     ),
     model_name: rawClip.model_name || null,
     major_model_version: rawClip.major_model_version || null,
+    is_speech: isSpeechClip(rawClip),
+    is_studio_export: isStudioExportClip(rawClip),
     task: rawClip.metadata?.task || rawClip.task || null,
     cover_clip_id: rawClip.metadata?.cover_clip_id || rawClip.cover_clip_id || null,
     video_cover_url: rawClip?.video_cover_url

@@ -420,6 +420,18 @@
         return false;
     }
 
+    function isSpeechClip(clip) {
+        if (!clip || typeof clip !== 'object') return false;
+        const meta = clip.metadata || clip.meta || {};
+        return meta.is_speech === true || meta.type === 'speech';
+    }
+
+    function isStudioExportClip(clip) {
+        if (!clip || typeof clip !== 'object') return false;
+        const meta = clip.metadata || clip.meta || {};
+        return meta.type === 'studio_export';
+    }
+
 
     function isSongFromOtherArtist(song) {
         // The API's own ownership flag is authoritative in *both* directions.
@@ -1153,18 +1165,47 @@
         return Math.max(existingCount, freshCount);
     }
 
+    function getSongModelKey(song) {
+        const modelName = String(song?.model_name || '').trim().toLowerCase();
+        const major = String(song?.major_model_version || '').trim().toLowerCase();
+
+        // Studio exports carry a studio_export metadata type and no model
+        // version; Speech generations set metadata.is_speech. Both are shown
+        // as their own model chips rather than falling back to model_name.
+        if (song?.is_speech || major === 'speech') return 'speech';
+        if (song?.is_studio_export || major === 'studio' || modelName === 'chirp-chirp') return 'studio';
+
+        if (modelName === 'chirp-junco-wild' || ['v6.1-wild', 'v6.1 wild', 'v6.1_wild', 'v6p1-wild', 'v6p1 wild', 'v6p1_wild'].includes(major)) return 'v6.1-wild';
+        if (modelName === 'chirp-junco' || major === 'v6.1' || major === 'v6p1') return 'v6.1';
+        if (modelName === 'chirp-hawk-wild' || major === 'v6-wild' || major === 'v6_wild' || major === 'v6 wild') return 'v6-wild';
+        if (modelName === 'chirp-goose' || major === 'v6-mini' || major === 'v6_mini' || major === 'v6 mini') return 'v6-mini';
+        if (modelName === 'chirp-bluejay' || major === 'v4.5+') return 'v4.5+';
+        if (modelName === 'chirp-auk' || major === 'v4.5') return 'v4.5';
+
+        const versionByModel = {
+            'chirp-fenix': 'v5.5',
+            'chirp-flounder': 'v5.5',
+            'chirp-crow': 'v5',
+            'chirp-v4': 'v4',
+            'chirp-v3-5': 'v3.5'
+        };
+        if (versionByModel[modelName]) return versionByModel[modelName];
+
+        if (modelName === 'chirp-hawk' || major === 'v6') return 'v6';
+        if (major) return major;
+        return modelName;
+    }
+
     function getModelVersionLabel(song) {
-        const modelName = (song?.model_name || '').toLowerCase();
-        const major = (song?.major_model_version || '').toLowerCase();
-
-        if (modelName === 'chirp-hawk') return 'V6';
-        if (modelName === 'chirp-hawk-wild') return 'V6-WILD';
-        if (modelName === 'chirp-goose') return 'V6-MINI';
-
-        if (major) {
-            return major.toUpperCase();
-        }
-
+        const key = getSongModelKey(song);
+        if (key === 'speech') return 'SPEECH';
+        if (key === 'studio') return 'STUDIO';
+        if (key === 'v6.1-wild') return 'V6.1-WILD';
+        if (key === 'v6.1') return 'V6.1';
+        if (key === 'v6-wild') return 'V6-WILD';
+        if (key === 'v6-mini') return 'V6-MINI';
+        if (key === 'v4.5+') return 'V4.5+';
+        if (key) return key.toUpperCase();
         return song?.model_name || '';
     }
 
@@ -1186,6 +1227,8 @@
             normalizePlayCount(leftSong?.play_count) === normalizePlayCount(rightSong?.play_count) &&
             (leftSong?.model_name || '') === (rightSong?.model_name || '') &&
             (leftSong?.major_model_version || '') === (rightSong?.major_model_version || '') &&
+            !!leftSong?.is_speech === !!rightSong?.is_speech &&
+            !!leftSong?.is_studio_export === !!rightSong?.is_studio_export &&
             (leftSong?.task || '') === (rightSong?.task || '') &&
             (leftSong?.cover_clip_id || '') === (rightSong?.cover_clip_id || '') &&
             (leftSong?.is_owned_by_current_user ?? null) === (rightSong?.is_owned_by_current_user ?? null)
@@ -1234,6 +1277,8 @@
             play_count: mergePlayCounts(existingSong.play_count, freshSong.play_count),
             model_name: freshSong.model_name || existingSong.model_name || null,
             major_model_version: freshSong.major_model_version || existingSong.major_model_version || null,
+            is_speech: freshSong.is_speech ?? existingSong.is_speech,
+            is_studio_export: freshSong.is_studio_export ?? existingSong.is_studio_export,
             task: freshSong.task || existingSong.task || null,
             cover_clip_id: freshSong.cover_clip_id || existingSong.cover_clip_id || null,
             owner_user_id: freshSong.owner_user_id || existingSong.owner_user_id,
@@ -1321,6 +1366,8 @@
             ),
             model_name: clip.model_name || rawClip?.model_name || null,
             major_model_version: clip.major_model_version || rawClip?.major_model_version || null,
+            is_speech: isSpeechClip(clip) || isSpeechClip(rawClip),
+            is_studio_export: isStudioExportClip(clip) || isStudioExportClip(rawClip),
             task: clip.metadata?.task || clip.task || rawClip?.metadata?.task || rawClip?.task || null,
             cover_clip_id: clip.metadata?.cover_clip_id || clip.cover_clip_id || rawClip?.metadata?.cover_clip_id || rawClip?.cover_clip_id || null,
             owner_user_id: extractFirstMatchingValue(clip, SONG_CLIP_FIELD_PATHS.ownerUserId, value => value || null)
@@ -4259,6 +4306,11 @@
             return true;
         }
 
+        // Model-chip flags added with the V6.1/Studio/Speech filters.
+        if (song.is_speech === undefined || song.is_studio_export === undefined) {
+            return true;
+        }
+
         return false;
     }
 
@@ -6555,28 +6607,25 @@
 
         const major = (song.major_model_version || '').toLowerCase();
         const modelName = (song.model_name || '').toLowerCase();
+        const modelKey = getSongModelKey(song);
 
         if (filterValue === '__unknown__') {
-            return !major && !modelName;
+            return !major && !modelName && !song?.is_speech && !song?.is_studio_export;
+        }
+
+        // Studio exports and Speech generations are their own categories — a
+        // Speech clip keeps its base model in major_model_version, but the
+        // Speech filter is the dedicated way to find it.
+        if (modelKey === 'speech' || modelKey === 'studio') {
+            return modelKey === filterValue;
         }
 
         if (filterValue === 'v6') {
-            return major === 'v6' || modelName === 'chirp-hawk' || modelName === 'chirp-hawk-wild' || modelName === 'chirp-goose';
+            return modelKey === 'v6' || modelKey === 'v6-wild' || modelKey === 'v6-mini' ||
+                major === 'v6' || modelName === 'chirp-hawk' || modelName === 'chirp-hawk-wild' || modelName === 'chirp-goose';
         }
 
-        if (major === filterValue) return true;
-
-        const versionByModel = {
-            'chirp-fenix': 'v5.5',
-            'chirp-flounder': 'v5.5',
-            'chirp-crow': 'v5',
-            'chirp-bluejay': 'v4.5',
-            'chirp-auk': 'v4.5',
-            'chirp-v4': 'v4',
-            'chirp-v3-5': 'v3.5'
-        };
-
-        return versionByModel[modelName] === filterValue;
+        return modelKey === filterValue;
     }
 
     function matchesSongFilters(song, filterState) {

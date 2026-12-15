@@ -61,6 +61,18 @@
         return false;
     }
 
+    function isSpeechClip(clip) {
+        if (!clip || typeof clip !== 'object') return false;
+        const meta = clip.metadata || clip.meta || {};
+        return meta.is_speech === true || meta.type === 'speech';
+    }
+
+    function isStudioExportClip(clip) {
+        if (!clip || typeof clip !== 'object') return false;
+        const meta = clip.metadata || clip.meta || {};
+        return meta.type === 'studio_export';
+    }
+
     function extractText(value) {
         if (typeof value === 'string') {
             const trimmed = value.trim();
@@ -566,6 +578,8 @@
                     play_count: normalizeClipPlayCount(clip),
                     model_name: clip.model_name || null,
                     major_model_version: clip.major_model_version || null,
+                    is_speech: isSpeechClip(clip),
+                    is_studio_export: isStudioExportClip(clip),
                     task: clip.metadata?.task || clip.task || null,
                     cover_clip_id: clip.metadata?.cover_clip_id || clip.cover_clip_id || null,
                     ...ownership

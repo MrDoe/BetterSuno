@@ -90,9 +90,16 @@
               <label style="margin-left: 12px !important">Model:</label>
               <select id="filterModel" class="bettersuno-select">
                 <option value="">All</option>
+                <option value="v6.1">V6.1</option>
+                <option value="v6.1-wild">V6.1-Wild</option>
                 <option value="v6">V6</option>
+                <option value="v6-wild">V6-Wild</option>
+                <option value="v6-mini">V6-Mini</option>
+                <option value="studio">Studio</option>
+                <option value="speech">Speech</option>
                 <option value="v5.5">V5.5</option>
                 <option value="v5">V5</option>
+                <option value="v4.5+">4.5+</option>
                 <option value="v4.5">V4.5</option>
                 <option value="v4">V4</option>
                 <option value="v3.5">V3.5</option>

@@ -178,7 +178,7 @@ Generate a song.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `mv` | string | Model/version — V6 family: `"chirp-hawk"` (default), `"chirp-hawk-wild"`, `"chirp-goose"` |
+| `mv` | string | Model/version — V6.1: `"chirp-junco"`, `"chirp-junco-wild"`; V6: `"chirp-hawk"` (default), `"chirp-hawk-wild"`, `"chirp-goose"`; legacy: `"chirp-fenix"` (V5.5), `"chirp-crow"` (V5), `"chirp-bluejay"` (V4.5+), `"chirp-auk"` (V4.5), `"chirp-v4"`, `"chirp-v3-5"` |
 | `gpt_description_prompt` | string | Style description (inspiration mode) or `""` (custom mode) |
 | `prompt` | string | Lyric text (custom mode) or `""` (inspiration mode) |
 | `make_instrumental` | boolean | Whether to generate instrumental only |
@@ -346,12 +346,35 @@ created_at          — string|null
 reaction_state      — "like"|"dislike"|null
 is_liked            — boolean
 is_stem             — boolean
+is_speech           — boolean (metadata.is_speech === true)
+is_studio_export    — boolean (metadata.type === "studio_export")
 upvote_count        — number
 owner_user_id       — string|null
 owner_handle        — string|null
 owner_display_name  — string|null
 is_owned_by_current_user — boolean
 ```
+
+### Model names and clip metadata
+
+| Model | `model_name` | `major_model_version` |
+|-------|--------------|-----------------------|
+| V6.1 | `chirp-junco` | `v6.1` |
+| V6.1-Wild | `chirp-junco-wild` | `v6.1-wild` (or `v6.1`) |
+| V6 | `chirp-hawk` | `v6` |
+| V6-Wild | `chirp-hawk` (or `chirp-hawk-wild`) | `v6-wild` |
+| V6-Mini | `chirp-goose` | `v6-mini` |
+| V4.5+ | `chirp-bluejay` | `v4.5+` (or `v4.5`) |
+| V4.5 | `chirp-auk` | `v4.5` |
+| V5.5 | `chirp-fenix` / `chirp-flounder` | `v5.5` |
+| V5 | `chirp-crow` | `v5` |
+| V4 | `chirp-v4` | `v4` |
+| V3.5 | `chirp-v3-5` | `v3.5` |
+
+Studio exports have `metadata.type: "studio_export"`, `model_name: "chirp-chirp"` and an empty
+`major_model_version`; Speech generations have `metadata.is_speech: true`. The clip API's
+`metadata.model_badges.songrow.display_name` uses uppercase labels (`V6.1`, `V6-WILD`,
+`V6-MINI`, `STUDIO`, ...).
 
 ---
 

@@ -127,6 +127,8 @@ test('both clip normalizers emit the same ownership and cover fields', async () 
     'play_count',
     'model_name',
     'major_model_version',
+    'is_speech',
+    'is_studio_export',
     'task',
     'cover_clip_id',
     'video_cover_url',
@@ -180,6 +182,8 @@ test('mergeSongMetadata carries every mutable field the normalizers emit', async
     'play_count',
     'model_name',
     'major_model_version',
+    'is_speech',
+    'is_studio_export',
     'task',
     'cover_clip_id',
     'owner_user_id',
@@ -193,6 +197,14 @@ test('mergeSongMetadata carries every mutable field the normalizers emit', async
       `mergeSongMetadata must merge ${field} — a field it does not carry is ` +
       'silently dropped on every metadata refresh');
   }
+});
+
+test('content-fetcher projection also carries the speech and studio flags', async () => {
+  const fetcher = await fs.readFile(path.join(ROOT, 'content-fetcher.js'), 'utf8');
+  assert.match(fetcher, /is_speech:\s*isSpeechClip\(clip\)/,
+    'content-fetcher songs must carry is_speech or the Speech filter misses them');
+  assert.match(fetcher, /is_studio_export:\s*isStudioExportClip\(clip\)/,
+    'content-fetcher songs must carry is_studio_export or the Studio filter misses them');
 });
 
 test('a changed cover video is noticed as a metadata change', async () => {

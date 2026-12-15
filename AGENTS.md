@@ -93,6 +93,9 @@ Liked, Stems, Public, Offline and Unplayed are **off → include → exclude**, 
 - **Matching goes through `matchesTriState`.** The currently playing song is always kept by the Unplayed filter; `markSongPlayed()` re-renders whenever Unplayed is not `off`, so both directions update.
 - **The empty-state message** says "No offline songs cached yet" only when Offline is in **include**; exclude uses the generic "No songs match" message.
 
+## Model labels and Model filter
+Song clips carry `model_name` + `major_model_version`, but not every model is a clean pair: V6-Wild clips can report `model_name: "chirp-hawk"` with `major_model_version: "v6-wild"`, Studio exports are `metadata.type === "studio_export"` (`model_name: "chirp-chirp"`, empty major), and Speech clips set `metadata.is_speech === true`. `getSongModelKey()` in `downloader.js` is the single resolver; both `getModelVersionLabel()` and `matchesModelFilter()` use it. The library normalizers store `is_speech` and `is_studio_export` booleans (same field-set invariant as `model_name`, carried by `mergeSongMetadata` and `content-fetcher.js`). The Model filter offers V6.1 / V6.1-Wild / Studio / Speech / 4.5+ / V6-Wild / V6-Mini alongside the older versions; `chirp-bluejay` is V4.5+ and `chirp-auk` is V4.5. Speech/Studio match only their own categories. Guard: `tests/library-filters.test.js`, `tests/normalizer-field-set.test.js`.
+
 ## Panel open path
 The star (bell) and the toolbar icon must open instantly and always — including on a stale session (extension updated, service worker asleep, IndexedDB blocked). Guards: `tests/panel-open-performance.test.js`, `tests/panel-launch.test.js`.
 
@@ -131,7 +134,7 @@ Sources 2 and 3 are **server-validated** against `GET /api/notification/v2?page=
 - **Always include `token:null, token_provider:null`** — else 422 `token_validation_failed`.
 - **Mode switch is `gpt_description_prompt`**: empty → Custom (uses `prompt` lyrics); non-empty → Inspiration (auto-lyrics, ignores `prompt`). `metadata.create_mode` is NOT the switch.
 - Sliders in `metadata.control_sliders` (`style_weight`, `weirdness_constraint`, `audio_weight`, 0–1) + `metadata.can_control_sliders` array.
-- **V6 models (2026-09)**: the create UI exposes only the current V6 family — `chirp-hawk` (V6, default), `chirp-hawk-wild` (V6-wild), `chirp-goose` (V6-mini). Old models (V5.5/V5/V4.5) were removed from the UI. Sent as top-level `mv`.
+- **V6 models (2026-09, V6.1 added 2026-12)**: the create picker exposes `chirp-junco` (V6.1, default), `chirp-junco-wild` (V6.1-wild), `chirp-hawk` (V6), `chirp-hawk-wild` (V6-wild), `chirp-goose` (V6-mini). Legacy keys (`chirp-fenix`, `chirp-crow`, `chirp-bluejay` = V4.5+, `chirp-auk` = V4.5, `chirp-v4`, `chirp-v3-5`) still generate. Sent as top-level `mv`.
 - **`params: {}` is no longer required (2026-09)** — the V6 web client omits it and generation succeeds without it. It was removed from the extension payloads; don't re-add.
 - New optional `metadata` fields the web client sends: `is_max_mode` (V6 Max Mode, plan feature `max-mode`), `vocal_gender` (`"m"`/`"f"`, flag `vocal-gender-toggle`), `create_surface`, `user_tier`, `disable_volume_normalization`, `batch_offset`, `is_mumble`, `sound_configs`, `model_config`. Top-level: `duration`, `lyrics_project_id`, `lyricist_id`, `transaction_uuid`.
 
