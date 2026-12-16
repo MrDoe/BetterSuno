@@ -316,6 +316,7 @@ test('the infinite-scroll path does not recompute the selection counters', async
       sortedFilteredSongs: songs,
       updateSelectedCount() { countUpdates += 1; },
       ensureSongListSentinel() {},
+      flushSongListReconciliation() {},
       renderedSongCount,
       songItemCache,
       getOrCreateSongListItem: (song) => ({ dataset: {}, songId: song.id }),
@@ -749,4 +750,143 @@ test('the intrinsic row height matches the real row height', async () => {
   assert.equal(px(cssValue(mobileItem, 'contain-intrinsic-size')), mobileExpected,
     `the mobile intrinsic height must be ${mobileExpected}px ` +
     '(80px thumbnail + 12px padding + 1px border)');
+});
+
+// ---------------------------------------------------------------------------
+// Playback state and background reconciliation are targeted/coalesced
+// ---------------------------------------------------------------------------
+
+test('playback state updates touch only the previous and current rows', async () => {
+  const source = await readDownloader();
+  const rowTouches = [];
+  const classToggles = [];
+  const songList = {
+    querySelectorAll() {
+      throw new Error('playback refresh must not scan the whole list');
+    }
+  };
+  const makeRow = (id) => ({
+    parentNode: songList,
+    classList: {
+      toggle(name, value) { classToggles.push({ id, name, value }); }
+    },
+    querySelector(selector) {
+      rowTouches.push({ id, selector });
+      return null;
+    }
+  });
+  const renderedSongItems = new Map([
+    ['a', makeRow('a')],
+    ['b', makeRow('b')],
+    ['c', makeRow('c')]
+  ]);
+  const functions = ['paintSongPlaybackRow', 'refreshVisibleSongPlaybackState']
+    .map(name => loadFunctionSource(source, name))
+    .join('\n\n');
+  const factory = new Function(
+    'songList', 'renderedSongItems', 'audioElement', 'playerTabPlayPause', 'playPauseBtn',
+    `
+    let currentPlayingSongId = 'b';
+    let lastPlaybackUiSongId = 'a';
+    ${functions}
+    return {
+      refreshVisibleSongPlaybackState,
+      setCurrent(id) { currentPlayingSongId = id; },
+      getLast() { return lastPlaybackUiSongId; }
+    };
+    `
+  );
+  const controller = factory(songList, renderedSongItems, { paused: false }, null, null);
+
+  controller.refreshVisibleSongPlaybackState();
+
+  assert.deepEqual(rowTouches.map(t => t.id).sort(), ['a', 'b'],
+    'only the previously marked row and the current row may be painted');
+  assert.deepEqual(classToggles, [
+    { id: 'a', name: 'playing', value: false },
+    { id: 'b', name: 'playing', value: true }
+  ]);
+  assert.equal(controller.getLast(), 'b');
+
+  rowTouches.length = 0;
+  classToggles.length = 0;
+  controller.setCurrent('c');
+  controller.refreshVisibleSongPlaybackState();
+
+  assert.deepEqual(rowTouches.map(t => t.id).sort(), ['b', 'c'],
+    'switching tracks touches the old and new rows, never the whole rendered list');
+  assert.deepEqual(classToggles, [
+    { id: 'b', name: 'playing', value: false },
+    { id: 'c', name: 'playing', value: true }
+  ]);
+});
+
+test('background list reconciliation is coalesced into one frame', async () => {
+  const source = await readDownloader();
+  const frames = [];
+  const renders = [];
+  const functions = ['flushSongListReconciliation', 'scheduleSongListReconciliation']
+    .map(name => loadFunctionSource(source, name))
+    .join('\n\n');
+  const factory = new Function(
+    'renderSongList', 'requestAnimationFrame', 'SONG_RENDER_BATCH_SIZE',
+    `
+    let songListReconciliationRafPending = false;
+    let pendingSongListReconciliationOptions = null;
+    ${functions}
+    return {
+      scheduleSongListReconciliation,
+      flushSongListReconciliation,
+      isPending() { return !!pendingSongListReconciliationOptions; }
+    };
+    `
+  );
+  const controller = factory(
+    (options) => renders.push(options),
+    (callback) => { frames.push(callback); return frames.length; },
+    40
+  );
+
+  controller.scheduleSongListReconciliation({ preserveScroll: false, minimumRenderCount: 40 });
+  controller.scheduleSongListReconciliation({ preserveScroll: true, minimumRenderCount: 80 });
+  controller.scheduleSongListReconciliation({ preserveScroll: false, minimumRenderCount: 40 });
+
+  assert.equal(frames.length, 1, 'a burst of page updates schedules one animation frame');
+  assert.equal(renders.length, 0, 'no full-list DOM work happens before the frame');
+
+  frames.shift()();
+  assert.deepEqual(renders, [{ preserveScroll: true, minimumRenderCount: 80 }],
+    'the queued render keeps scroll preservation and the largest requested window');
+  assert.equal(controller.isPending(), false);
+  assert.equal(controller.flushSongListReconciliation(), false, 'an empty flush is a no-op');
+});
+
+test('chunk rendering flushes deferred reconciliation before appending rows', async () => {
+  const source = await readDownloader();
+  const chunk = extractFunctionBody(source, 'function renderSongListChunk(', 'renderSongListChunk');
+  const flushIndex = chunk.indexOf('flushSongListReconciliation();');
+  const startIndex = chunk.indexOf('const start = renderedSongCount;');
+
+  assert.notEqual(flushIndex, -1, 'the chunk renderer must flush pending reconciliation');
+  assert.notEqual(startIndex, -1, 'expected the append start calculation');
+  assert.ok(flushIndex < startIndex,
+    'the sorted model must be reconciled before start/end indices are used');
+});
+
+test('crawled page merges defer full-list DOM reconciliation', async () => {
+  const source = await readDownloader();
+  const merge = extractFunctionBody(source, 'function mergeSongs(', 'mergeSongs');
+  const metadata = extractFunctionBody(source, 'function applySongMetadataUpdates(', 'applySongMetadataUpdates');
+  const apply = extractFunctionBody(source, 'function applyFilter(', 'applyFilter');
+
+  assert.match(merge, /defer:\s*true/,
+    'mergeSongs must update the model and queue reconciliation instead of rendering per page');
+  assert.match(metadata, /defer:\s*true/,
+    'metadata updates must use the same coalesced reconciliation path');
+  assert.match(metadata, /scheduleLibrarySave\(\)/,
+    'visible metadata updates must use the shared coalesced library writer');
+  assert.doesNotMatch(metadata, /void saveToStorage\(\)/,
+    'visible metadata updates must not write the whole library per batch');
+  assert.match(apply, /pendingSongListReconciliationOptions = null/,
+    'an immediate filter/sort action must cancel any queued background reconciliation');
 });

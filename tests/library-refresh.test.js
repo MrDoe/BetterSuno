@@ -275,3 +275,33 @@ test('seeded pages pass through the same dedupe and target gates as fetched page
   assert.deepEqual(songs.map(s => s.id), ['a', 'c']);
   assert.deepEqual([...seenIds], ['a', 'c']);
 });
+
+test('fetch terminal events flush deferred list reconciliation and library persistence', async () => {
+  const source = await fs.readFile(path.join(ROOT, 'downloader.js'), 'utf8');
+  const start = source.indexOf('if (message.action === "songs_fetched")');
+  const end = source.indexOf('if (message.action === "download_complete")', start);
+  assert.ok(start !== -1 && end > start, 'expected the fetch terminal handlers');
+  const region = source.slice(start, end);
+
+  assert.equal((region.match(/flushSongListReconciliation\(\);/g) || []).length, 3,
+    'songs_fetched, fetch_stopped and fetch_error must each flush the final list render');
+  assert.equal((region.match(/flushLibrarySave\(\);/g) || []).length, 3,
+    'all three run-end events must still flush the coalesced library save');
+  assert.doesNotMatch(region, /saveToStorage\(\)/,
+    'the full-fetch terminal branch must not start a second full-library write beside flushLibrarySave');
+});
+
+test('visible metadata refresh persists only when the crawl queue is idle', async () => {
+  const source = await fs.readFile(path.join(ROOT, 'downloader.js'), 'utf8');
+  const start = source.indexOf('    async function refreshVisibleSongsMetadata(');
+  const end = source.indexOf('    async function clearStorage(', start);
+  assert.ok(start !== -1 && end > start, 'expected refreshVisibleSongsMetadata');
+  const fn = source.slice(start, end);
+
+  assert.match(fn, /currentFetchMode === 'idle'/,
+    'the metadata queue must check whether a crawl is still active');
+  assert.match(fn, /flushLibrarySave\(\)/,
+    'an idle metadata queue must flush the scheduled library write');
+  assert.doesNotMatch(fn, /await saveToStorage\(\)|void saveToStorage\(\)/,
+    'metadata refresh must go through the coalesced writer instead of writing per page');
+});

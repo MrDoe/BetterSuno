@@ -11,6 +11,13 @@
     let currentPlayingSongId = null;
     let cachedSongIds = new Set();
     let currentBlobUrl = null;
+    // Every play/stop intent gets a generation. Async cache reads, decrypts,
+    // fallbacks and play() rejections must all prove they still own the latest
+    // request before touching the shared audio element or playback UI.
+    let playbackRequestGeneration = 0;
+    let playbackIsLoading = false;
+    let audioSourceAttached = false;
+    let lastPlaybackUiSongId = null;
     // The audio element is shared across songs, so the previous song's {once:true}
     // error listener has to be detached explicitly — it only self-removes if an
     // error actually fires, which a healthy playback never does.
@@ -69,6 +76,8 @@
 
     let songListScrollRafPending = false;
     let songChunkRenderRafPending = false;
+    let songListReconciliationRafPending = false;
+    let pendingSongListReconciliationOptions = null;
     // songId → song, rebuilt only when the underlying collections are replaced.
     let songLookupCache = { allSongsRef: null, playlistRef: null, map: new Map() };
     let metadataRefreshInFlight = false;
@@ -2623,184 +2632,409 @@
         }));
     }
 
-    async function togglePlay(song) {
-        if (!song || !song.audio_url) {
+    function isCurrentPlaybackRequest(generation, songId) {
+        return playbackRequestGeneration === generation
+            && currentPlayingSongId === songId;
+    }
+
+    function revokeBlobUrl(url) {
+        if (!url) {
+            return;
+        }
+        try {
+            URL.revokeObjectURL(url);
+        } catch (e) {
+            console.debug('[Downloader] Failed to revoke blob URL:', e);
+        }
+    }
+
+    function clearActiveAudioErrorHandler() {
+        if (activeAudioErrorHandler && audioElement) {
+            audioElement.removeEventListener('error', activeAudioErrorHandler);
+        }
+        activeAudioErrorHandler = null;
+    }
+
+    function clearPendingMcpSeek() {
+        if (activeMcpSeekHandler && audioElement) {
+            audioElement.removeEventListener('playing', activeMcpSeekHandler);
+        }
+        activeMcpSeekHandler = null;
+    }
+
+    function detachAudioSource() {
+        if (!audioElement) {
+            return;
+        }
+        audioElement.pause();
+        audioElement.removeAttribute('src');
+        audioElement.load();
+    }
+
+    function dropCurrentBlobUrl() {
+        const url = currentBlobUrl;
+        currentBlobUrl = null;
+        revokeBlobUrl(url);
+    }
+
+    // Invalidate all in-flight playback work. Any cache read, decrypt, fallback
+    // or play() result that started before this call fails its generation check
+    // and therefore cannot touch the audio element any more.
+    function invalidatePlaybackWork({ detach = true, revoke = true } = {}) {
+        playbackRequestGeneration += 1;
+        playbackIsLoading = false;
+        clearPendingMcpSeek();
+        clearActiveAudioErrorHandler();
+        if (detach) {
+            detachAudioSource();
+            audioSourceAttached = false;
+        }
+        if (revoke) {
+            dropCurrentBlobUrl();
+        }
+    }
+
+    function stopPlayback() {
+        invalidatePlaybackWork({ detach: true, revoke: true });
+        currentPlayingSongId = null;
+        setPlaybackState('paused');
+        if (playerTitle) {
+            playerTitle.textContent = 'No song playing';
+        }
+        updatePlayerProgressUi();
+        updatePlayerTabUi(null);
+        refreshVisibleSongPlaybackState();
+    }
+
+    function pausePlayback() {
+        if (!audioElement) {
+            return;
+        }
+        // Pausing while a source is still being read/decrypted cancels that work
+        // and detaches the element. Pausing a mounted source just pauses it so
+        // resuming stays instant.
+        if (playbackIsLoading) {
+            invalidatePlaybackWork({ detach: true, revoke: true });
             setPlaybackState('paused');
+            refreshVisibleSongPlaybackState();
+            return;
+        }
+        audioElement.pause();
+        setPlaybackState('paused');
+        refreshVisibleSongPlaybackState();
+    }
+
+    function armPendingMcpSeek(generation, songId, startTime) {
+        clearPendingMcpSeek();
+        const numericStart = Number(startTime);
+        if (!Number.isFinite(numericStart) || numericStart <= 0 || !audioElement) {
+            return;
+        }
+        const onPlaying = () => {
+            if (activeMcpSeekHandler === onPlaying) {
+                activeMcpSeekHandler = null;
+            }
+            audioElement.removeEventListener('playing', onPlaying);
+            if (!isCurrentPlaybackRequest(generation, songId)) {
+                return;
+            }
+            try {
+                audioElement.currentTime = numericStart;
+            } catch (e) {
+                console.debug('[Downloader] MCP start_time seek failed:', e);
+            }
+        };
+        activeMcpSeekHandler = onPlaying;
+        audioElement.addEventListener('playing', onPlaying, { once: true });
+    }
+
+    function resumeAttachedAudio(startTime = 0) {
+        if (!audioElement || !currentPlayingSongId || !audioSourceAttached) {
+            return;
+        }
+        const generation = playbackRequestGeneration;
+        const songId = currentPlayingSongId;
+        playbackIsLoading = true;
+        setPlaybackState('loading');
+        armPendingMcpSeek(generation, songId, startTime);
+        let playPromise;
+        try {
+            playPromise = audioElement.play();
+        } catch (e) {
+            playPromise = Promise.reject(e);
+        }
+        if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch((e) => {
+                if (!isCurrentPlaybackRequest(generation, songId)) {
+                    return;
+                }
+                playbackIsLoading = false;
+                setPlaybackState('paused');
+                refreshVisibleSongPlaybackState();
+                console.debug('[Downloader] Play promise rejected:', e);
+            });
+        }
+    }
+
+    function toggleCurrentAudioPlayback() {
+        if (!audioElement || !currentPlayingSongId) {
+            return;
+        }
+        if (!audioElement.paused) {
+            pausePlayback();
+            return;
+        }
+        if (!audioSourceAttached || playbackIsLoading) {
+            const song = getSongLookupMap().get(currentPlayingSongId);
+            if (song) {
+                void togglePlay(song);
+                return;
+            }
+        }
+        resumeAttachedAudio();
+    }
+
+    async function togglePlay(song, { startTime = 0 } = {}) {
+        if (!song || !song.audio_url) {
+            stopPlayback();
             return;
         }
 
-        if (currentPlayingSongId === song.id) {
-            if (audioElement.paused) {
-                haptic();
-                setPlaybackState('loading');
-                audioElement.play().catch((e) => {
-                    setPlaybackState('paused');
-                    console.debug('[Downloader] Play promise rejected:', e);
-                });
-                playPauseBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
-            } else {
-                haptic();
-                setPlaybackState('paused');
-                audioElement.pause();
-                playPauseBtn.textContent = '▶';
-            }
-        } else {
-            // Remember the previous blob URL so we can revoke it after switching sources
-            const prevBlobUrl = currentBlobUrl;
-            currentBlobUrl = null;
+        const isSameSong = currentPlayingSongId === song.id;
+        if (isSameSong && audioElement && !audioElement.paused) {
+            pausePlayback();
+            return;
+        }
 
-            currentPlayingSongId = song.id;
+        if (isSameSong && audioElement && audioSourceAttached && !playbackIsLoading) {
+            haptic();
+            resumeAttachedAudio(startTime);
+            return;
+        }
+
+        const generation = ++playbackRequestGeneration;
+        const ownsRequest = () => isCurrentPlaybackRequest(generation, song.id);
+        playbackIsLoading = true;
+        clearPendingMcpSeek();
+        clearActiveAudioErrorHandler();
+
+        // Detach the previous source before any await: the selected track is
+        // immediately silent and a stale pause event cannot clobber loading UI.
+        audioSourceAttached = false;
+        detachAudioSource();
+        dropCurrentBlobUrl();
+        updatePlayerProgressUi();
+
+        const previousSongId = currentPlayingSongId;
+        currentPlayingSongId = song.id;
+        if (previousSongId !== song.id) {
             markSongPlayed(song.id);
             // Fire-and-forget: caching must never delay or block playback.
             void autoCachePlayedSong(song);
+        }
 
-            // Reset progress immediately so next/previous track changes are reflected
-            // before metadata/timeupdate events arrive for the new source.
-            if (audioElement) {
-                audioElement.pause();
-                audioElement.removeAttribute('src');
-                audioElement.load();
-                updatePlayerProgressUi();
+        setPlaybackState('loading');
+        miniPlayer.style.display = 'block';
+        playerTitle.textContent = song.title || 'Untitled';
+        updatePlayerTabUi(song);
+        refreshVisibleSongPlaybackState();
+
+        // Use cached audio if available, otherwise stream online (respect requested format if
+        // available). A cache read must never be fatal: by this point the song is already
+        // marked as playing and audioElement.src has been cleared, so rejecting here would
+        // leave the UI showing a playing song with no audio and no mini-player, and most
+        // togglePlay callers do not catch. Treat a failed read as "nothing cached".
+        let cachedBlob = null;
+        try {
+            cachedBlob = await getAudioBlobFromIDB(song.id);
+        } catch (e) {
+            if (!ownsRequest()) {
+                return;
             }
+            console.warn('[Downloader] Cached audio read failed, falling back to stream:', e?.message || e);
+        }
+        if (!ownsRequest()) {
+            return;
+        }
 
-            setPlaybackState('loading');
-
-            // Use cached audio if available, otherwise stream online (respect requested format if
-            // available). A cache read must never be fatal: by this point the song is already
-            // marked as playing and audioElement.src has been cleared, so rejecting here would
-            // leave the UI showing a playing song with no audio and no mini-player, and most
-            // togglePlay callers do not catch. Treat a failed read as "nothing cached".
-            let cachedBlob = null;
-            try {
-                cachedBlob = await getAudioBlobFromIDB(song.id);
-            } catch (e) {
-                console.warn('[Downloader] Cached audio read failed, falling back to stream:', e?.message || e);
+        // Which source the element is on, so the error handler knows what to
+        // try next: 'progressive' → decrypt, 'blob' → raw URL.
+        let playbackSourceKind = 'plain';
+        if (cachedBlob) {
+            playbackSourceKind = 'blob';
+            const blobUrl = URL.createObjectURL(cachedBlob);
+            if (!ownsRequest()) {
+                revokeBlobUrl(blobUrl);
+                return;
             }
-            // Which source the element is on, so the error handler knows what to
-            // try next: 'progressive' → decrypt, 'blob' → raw URL.
-            let playbackSourceKind = 'plain';
-            if (cachedBlob) {
-                playbackSourceKind = 'blob';
-                currentBlobUrl = URL.createObjectURL(cachedBlob);
-                audioElement.src = currentBlobUrl;
-            } else if (song.audio_encrypted || isSunoDecoyUrl(song.audio_url) || !song.audio_url) {
-                // Prefer an unencoded progressive asset when the record has one: a
-                // plain <audio> element streams it natively. Suno does not publish
-                // one today (see getProgressivePlaybackUrl), so this normally falls
-                // through to the licensed path.
-                const desiredFormat = getSelectedFormat();
-                const progressiveUrl = getProgressivePlaybackUrl(song, desiredFormat);
+            currentBlobUrl = blobUrl;
+            audioElement.src = currentBlobUrl;
+        } else if (song.audio_encrypted || isSunoDecoyUrl(song.audio_url) || !song.audio_url) {
+            // Prefer an unencoded progressive asset when the record has one: a
+            // plain <audio> element streams it natively. Suno does not publish
+            // one today (see getProgressivePlaybackUrl), so this normally falls
+            // through to the licensed path.
+            const desiredFormat = getSelectedFormat();
+            const progressiveUrl = getProgressivePlaybackUrl(song, desiredFormat);
 
-                if (progressiveUrl) {
-                    playbackSourceKind = 'progressive';
-                    audioElement.src = progressiveUrl;
-                } else {
-                    // Suno encrypts clip audio (m4a-opus). Fetch the license, decrypt
-                    // in the background, cache the result, then play the blob. Also
-                    // handles older cached songs whose audio_url is still the
-                    // /api/forbidden decoy (re-fetched in the background).
-                    try {
-                        const blob = await resolveEncryptedAudioBlob(song);
-                        playbackSourceKind = 'blob';
-                        currentBlobUrl = URL.createObjectURL(blob);
-                        audioElement.src = currentBlobUrl;
-                    } catch (e) {
-                        console.error('[Downloader] Encrypted audio resolve failed:', e?.message || String(e));
-                        playbackSourceKind = 'raw';
-                        audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
-                    }
-                }
+            if (progressiveUrl) {
+                playbackSourceKind = 'progressive';
+                audioElement.src = progressiveUrl;
             } else {
-                const desiredFormat = getSelectedFormat();
-                audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
-            }
-
-            audioElement.currentTime = 0;
-            updatePlayerProgressUi();
-
-            // Revoke the previous blob URL now that the audio element has moved to the new source
-            if (prevBlobUrl) {
-                URL.revokeObjectURL(prevBlobUrl);
-            }
-
-            const currentSongIdForError = song.id;
-            // {once:true} only self-removes when an error actually fires, so each
-            // source swap re-arms the handler for the next stage of the fallback.
-            const rearmAudioErrorHandler = () => {
-                if (activeAudioErrorHandler) {
-                    audioElement.removeEventListener('error', activeAudioErrorHandler);
-                }
-                activeAudioErrorHandler = onErrorHandler;
-                audioElement.addEventListener('error', onErrorHandler, { once: true });
-            };
-            const onErrorHandler = () => {
-                if (currentPlayingSongId !== currentSongIdForError) return;
-
-                // A progressive stream can fail on an expired URL or a CDN
-                // rejection. There is nothing to refresh (the feed advertises
-                // only the encrypted asset), so go straight to the licensed
-                // decrypt path — never to the /api/forbidden decoy.
-                if (playbackSourceKind === 'progressive') {
-                    playbackSourceKind = 'retrying';
-                    (async () => {
-                        if (currentPlayingSongId !== currentSongIdForError) return;
-                        try {
-                            console.log('[Downloader] Progressive stream failed, falling back to licensed resolve');
-                            const blob = await resolveEncryptedAudioBlob(song);
-                            if (currentPlayingSongId !== currentSongIdForError) return;
-                            const prevBlob = currentBlobUrl;
-                            playbackSourceKind = 'blob';
-                            currentBlobUrl = URL.createObjectURL(blob);
-                            if (prevBlob) {
-                                URL.revokeObjectURL(prevBlob);
-                            }
-                            audioElement.src = currentBlobUrl;
-                            rearmAudioErrorHandler();
-                            audioElement.load();
-                            await audioElement.play();
-                        } catch (e) {
-                            console.error('[Downloader] Licensed resolve fallback failed:', e?.message || String(e));
-                            if (currentPlayingSongId === currentSongIdForError) {
-                                setPlaybackState('paused');
-                            }
-                        }
-                    })();
-                    return;
-                }
-
-                // Suno's CDN rejects synthesized format rewrites, so fall back to
-                // the raw audio URL the API actually served (never re-rewrite).
-                // A /api/forbidden decoy is not a source — playing it can only fail.
-                const rawUrl = song.audio_url;
-                if (rawUrl && rawUrl !== audioElement.src && !isSunoDecoyUrl(rawUrl)) {
-                    console.log('[Downloader] Playback failed, falling back to raw Suno URL:', rawUrl);
+                // Suno encrypts clip audio (m4a-opus). Fetch the license, decrypt
+                // in the background, cache the result, then play the blob. Also
+                // handles older cached songs whose audio_url is still the
+                // /api/forbidden decoy (re-fetched in the background).
+                try {
+                    const blob = await resolveEncryptedAudioBlob(song);
+                    if (!ownsRequest()) {
+                        return;
+                    }
+                    playbackSourceKind = 'blob';
+                    const blobUrl = URL.createObjectURL(blob);
+                    if (!ownsRequest()) {
+                        revokeBlobUrl(blobUrl);
+                        return;
+                    }
+                    currentBlobUrl = blobUrl;
+                    audioElement.src = currentBlobUrl;
+                } catch (e) {
+                    if (!ownsRequest()) {
+                        return;
+                    }
+                    console.error('[Downloader] Encrypted audio resolve failed:', e?.message || String(e));
                     playbackSourceKind = 'raw';
-                    audioElement.src = rawUrl;
-                    audioElement.load();
-                    audioElement.play().catch(e => {
-                        if (currentPlayingSongId === currentSongIdForError) {
+                    audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
+                }
+            }
+        } else {
+            const desiredFormat = getSelectedFormat();
+            audioElement.src = getPlayableAudioUrl(song, desiredFormat) || song.audio_url;
+        }
+
+        if (!ownsRequest()) {
+            return;
+        }
+        audioSourceAttached = true;
+        audioElement.currentTime = 0;
+        updatePlayerProgressUi();
+
+        // {once:true} only self-removes when an error actually fires, so each
+        // source swap re-arms the handler for the next stage of the fallback.
+        const rearmAudioErrorHandler = () => {
+            clearActiveAudioErrorHandler();
+            if (!ownsRequest()) {
+                return;
+            }
+            activeAudioErrorHandler = onErrorHandler;
+            audioElement.addEventListener('error', onErrorHandler, { once: true });
+        };
+        const onErrorHandler = () => {
+            if (!ownsRequest()) {
+                return;
+            }
+
+            // A progressive stream can fail on an expired URL or a CDN
+            // rejection. There is nothing to refresh (the feed advertises
+            // only the encrypted asset), so go straight to the licensed
+            // decrypt path — never to the /api/forbidden decoy.
+            if (playbackSourceKind === 'progressive') {
+                playbackSourceKind = 'retrying';
+                playbackIsLoading = true;
+                (async () => {
+                    if (!ownsRequest()) {
+                        return;
+                    }
+                    try {
+                        console.log('[Downloader] Progressive stream failed, falling back to licensed resolve');
+                        const blob = await resolveEncryptedAudioBlob(song);
+                        if (!ownsRequest()) {
+                            return;
+                        }
+                        const blobUrl = URL.createObjectURL(blob);
+                        if (!ownsRequest()) {
+                            revokeBlobUrl(blobUrl);
+                            return;
+                        }
+                        const prevBlob = currentBlobUrl;
+                        playbackSourceKind = 'blob';
+                        currentBlobUrl = blobUrl;
+                        audioElement.src = currentBlobUrl;
+                        if (prevBlob && prevBlob !== currentBlobUrl) {
+                            revokeBlobUrl(prevBlob);
+                        }
+                        audioSourceAttached = true;
+                        rearmAudioErrorHandler();
+                        audioElement.load();
+                        await audioElement.play();
+                    } catch (e) {
+                        if (ownsRequest()) {
+                            playbackIsLoading = false;
                             setPlaybackState('paused');
+                            refreshVisibleSongPlaybackState();
+                            console.error('[Downloader] Licensed resolve fallback failed:', e?.message || String(e));
+                        }
+                    }
+                })();
+                return;
+            }
+
+            // Suno's CDN rejects synthesized format rewrites, so fall back to
+            // the raw audio URL the API actually served (never re-rewrite).
+            // A /api/forbidden decoy is not a source — playing it can only fail.
+            const rawUrl = song.audio_url;
+            if (rawUrl && rawUrl !== audioElement.src && !isSunoDecoyUrl(rawUrl)) {
+                console.log('[Downloader] Playback failed, falling back to raw Suno URL:', rawUrl);
+                playbackSourceKind = 'raw';
+                playbackIsLoading = true;
+                const prevBlob = currentBlobUrl;
+                currentBlobUrl = null;
+                audioElement.src = rawUrl;
+                if (prevBlob) {
+                    revokeBlobUrl(prevBlob);
+                }
+                audioSourceAttached = true;
+                audioElement.load();
+                const playPromise = audioElement.play();
+                if (playPromise && typeof playPromise.catch === 'function') {
+                    playPromise.catch(e => {
+                        if (ownsRequest()) {
+                            playbackIsLoading = false;
+                            setPlaybackState('paused');
+                            refreshVisibleSongPlaybackState();
                         }
                         console.error('[Downloader] Raw URL fallback also failed:', e);
                     });
-                } else if (currentPlayingSongId === currentSongIdForError) {
-                    setPlaybackState('paused');
                 }
-            };
-            rearmAudioErrorHandler();
+            } else if (ownsRequest()) {
+                playbackIsLoading = false;
+                setPlaybackState('paused');
+                refreshVisibleSongPlaybackState();
+            }
+        };
+        rearmAudioErrorHandler();
+        armPendingMcpSeek(generation, song.id, startTime);
 
-            audioElement.load();
-            audioElement.play().catch(e => {
-                if (currentPlayingSongId === currentSongIdForError) {
-                    setPlaybackState('paused');
+        audioElement.load();
+        let playPromise;
+        try {
+            playPromise = audioElement.play();
+        } catch (e) {
+            playPromise = Promise.reject(e);
+        }
+        if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(e => {
+                if (!ownsRequest()) {
+                    return;
                 }
+                playbackIsLoading = false;
+                setPlaybackState('paused');
+                refreshVisibleSongPlaybackState();
                 console.debug('[Downloader] Play promise rejected:', e);
             });
-            miniPlayer.style.display = 'block';
-            playerTitle.textContent = song.title || 'Untitled';
+        }
+        if (ownsRequest()) {
             playPauseBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
-
-            updatePlayerTabUi(song);
             refreshVisibleSongPlaybackState();
         }
     }
@@ -3017,12 +3251,10 @@
     async function playNextSongAutomatically() {
         const nextSong = getNextSongForPlayback();
         if (!nextSong) {
-            currentPlayingSongId = null;
-            setPlaybackState('paused');
-            playPauseBtn.textContent = '▶';
-            playerTitle.textContent = 'Queue finished';
-            updatePlayerTabUi(null);
-            refreshVisibleSongPlaybackState();
+            stopPlayback();
+            if (playerTitle) {
+                playerTitle.textContent = 'Queue finished';
+            }
             return;
         }
 
@@ -3037,26 +3269,13 @@
     if (playPauseBtn) {
         playPauseBtn.addEventListener('click', () => {
             haptic();
-            if (audioElement.paused) {
-                audioElement.play();
-                playPauseBtn.textContent = '■';
-            } else {
-                audioElement.pause();
-                playPauseBtn.textContent = '▶';
-            }
-            refreshVisibleSongPlaybackState();
+            toggleCurrentAudioPlayback();
         });
     }
 
     if (playerTabPlayPause) {
         playerTabPlayPause.addEventListener('click', () => {
-            if (!audioElement) return;
-            if (audioElement.paused) {
-                audioElement.play();
-            } else {
-                audioElement.pause();
-            }
-            refreshVisibleSongPlaybackState();
+            toggleCurrentAudioPlayback();
         });
     }
 
@@ -3064,7 +3283,7 @@
         playerTabPrev.addEventListener('click', () => {
             const prevSong = getPreviousSong();
             if (prevSong) {
-                togglePlay(prevSong);
+                void togglePlay(prevSong);
             }
         });
     }
@@ -3073,7 +3292,7 @@
         playerTabNext.addEventListener('click', () => {
             const nextSong = getNextSongForPlayback();
             if (nextSong) {
-                togglePlay(nextSong);
+                void togglePlay(nextSong);
             }
         });
     }
@@ -3100,11 +3319,30 @@
         });
 
         audioElement.addEventListener('play', () => {
+            if (!currentPlayingSongId || !audioSourceAttached) {
+                return;
+            }
+            playbackIsLoading = false;
+            setPlaybackState('playing');
+            refreshVisibleSongPlaybackState();
+        });
+
+        audioElement.addEventListener('playing', () => {
+            if (!currentPlayingSongId || !audioSourceAttached) {
+                return;
+            }
+            playbackIsLoading = false;
             setPlaybackState('playing');
             refreshVisibleSongPlaybackState();
         });
 
         audioElement.addEventListener('pause', () => {
+            // Detaching the old source during a track switch queues a pause
+            // event. While a new request is loading it must not overwrite the
+            // loading state or playback UI.
+            if (playbackIsLoading) {
+                return;
+            }
             setPlaybackState('paused');
             refreshVisibleSongPlaybackState();
         });
@@ -4195,7 +4433,8 @@
             }
             applyFilter({
                 preserveScroll: true,
-                minimumRenderCount: Math.max(renderedSongCount, SONG_RENDER_BATCH_SIZE)
+                minimumRenderCount: Math.max(renderedSongCount, SONG_RENDER_BATCH_SIZE),
+                defer: true
             });
             // One coalesced write for the whole run instead of one per page;
             // flushed when the run ends.
@@ -4274,9 +4513,10 @@
             }
             applyFilter({
                 preserveScroll: true,
-                minimumRenderCount: Math.max(renderedSongCount, SONG_RENDER_BATCH_SIZE)
+                minimumRenderCount: Math.max(renderedSongCount, SONG_RENDER_BATCH_SIZE),
+                defer: true
             });
-            void saveToStorage();
+            scheduleLibrarySave();
         }
 
         if (staleImageSongIds.size > 0) {
@@ -4373,6 +4613,12 @@
             } finally {
                 metadataRefreshInFlight = false;
             }
+        }
+
+        // Visible-row metadata refreshes persist through the shared coalesced
+        // writer. During a crawl the run-end flush owns the write instead.
+        if (currentFetchMode === 'idle') {
+            flushLibrarySave();
         }
     }
 
@@ -5641,36 +5887,27 @@
 
         if (message.action === "mcp_play_song") {
             if (message.song) {
-                togglePlay(message.song).catch((e) => {
-                    setPlaybackState('paused');
+                const startTime = Number(message.start_time);
+                const normalizedStart = Number.isFinite(startTime) && startTime > 0 ? startTime : 0;
+                const expectedGeneration = playbackRequestGeneration + 1;
+                const songId = message.song.id;
+                togglePlay(message.song, { startTime: normalizedStart }).catch((e) => {
+                    // A failed request may only pause playback if it still owns
+                    // the audio element. An older MCP call must not interrupt a
+                    // newer track selection.
+                    if (playbackRequestGeneration === expectedGeneration && currentPlayingSongId === songId) {
+                        playbackIsLoading = false;
+                        setPlaybackState('paused');
+                        refreshVisibleSongPlaybackState();
+                    }
                     console.error('[Downloader] mcp_play_song failed:', e?.message || e);
                 });
-                const startTime = Number(message.start_time);
-                if (Number.isFinite(startTime) && startTime > 0 && audioElement) {
-                    // Drop any pending seek from a previous request first: {once:true}
-                    // only self-removes if 'playing' actually fires, so a failed
-                    // playback would otherwise leave it attached indefinitely.
-                    if (activeMcpSeekHandler) {
-                        audioElement.removeEventListener('playing', activeMcpSeekHandler);
-                    }
-                    const onPlaying = () => {
-                        try { audioElement.currentTime = startTime; } catch (e) {}
-                        if (activeMcpSeekHandler === onPlaying) activeMcpSeekHandler = null;
-                        audioElement.removeEventListener('playing', onPlaying);
-                    };
-                    activeMcpSeekHandler = onPlaying;
-                    audioElement.addEventListener('playing', onPlaying, { once: true });
-                }
             }
             return;
         }
 
         if (message.action === "mcp_stop_playback") {
-            if (audioElement) {
-                audioElement.pause();
-                currentPlayingSongId = null;
-                if (playPauseBtn) playPauseBtn.textContent = '▶';
-            }
+            stopPlayback();
             return;
         }
 
@@ -5831,7 +6068,7 @@
                         minimumRenderCount: Math.max(renderedSongCount, SONG_RENDER_BATCH_SIZE)
                     });
                 }
-                saveToStorage();
+                scheduleLibrarySave();
                 void saveSyncMeta({
                     lastSyncAt: completedAt,
                     lastFullSyncAt: completedAt,
@@ -5846,6 +6083,7 @@
             }
             currentFetchMode = 'idle';
             currentMetadataRefreshRequested = false;
+            flushSongListReconciliation();
             flushLibrarySave();
         }
         if (message.action === "fetch_stopped") {
@@ -5858,6 +6096,7 @@
             currentFetchMode = 'idle';
             currentMetadataRefreshRequested = false;
             // A partial crawl's merges are still worth persisting once.
+            flushSongListReconciliation();
             flushLibrarySave();
         }
         if (message.action === "fetch_error") {
@@ -5871,6 +6110,7 @@
             currentFetchMode = 'idle';
             currentMetadataRefreshRequested = false;
             // Pages that did merge before the failure are still persisted.
+            flushSongListReconciliation();
             flushLibrarySave();
         }
 
@@ -5914,6 +6154,48 @@
         const run = () => {
             songChunkRenderRafPending = false;
             renderSongListChunk(SONG_RENDER_BATCH_SIZE, { updateCount: false });
+        };
+        if (typeof requestAnimationFrame === 'function') {
+            requestAnimationFrame(run);
+        } else {
+            setTimeout(run, 0);
+        }
+    }
+
+    // Merge/refresh pages update the list model frequently. Reconciling the DOM
+    // once per frame (or before the next infinite-scroll append) keeps scroll
+    // work from interleaving with a full-list render on every crawled page.
+    function flushSongListReconciliation() {
+        if (!pendingSongListReconciliationOptions) {
+            return false;
+        }
+        const options = pendingSongListReconciliationOptions;
+        pendingSongListReconciliationOptions = null;
+        songListReconciliationRafPending = false;
+        renderSongList(options);
+        return true;
+    }
+
+    function scheduleSongListReconciliation(options = {}) {
+        const {
+            preserveScroll = false,
+            minimumRenderCount = SONG_RENDER_BATCH_SIZE
+        } = options;
+        const previous = pendingSongListReconciliationOptions;
+        pendingSongListReconciliationOptions = {
+            preserveScroll: (previous?.preserveScroll || false) || preserveScroll,
+            minimumRenderCount: Math.max(
+                previous?.minimumRenderCount || SONG_RENDER_BATCH_SIZE,
+                minimumRenderCount
+            )
+        };
+        if (songListReconciliationRafPending) {
+            return;
+        }
+        songListReconciliationRafPending = true;
+        const run = () => {
+            songListReconciliationRafPending = false;
+            flushSongListReconciliation();
         };
         if (typeof requestAnimationFrame === 'function') {
             requestAnimationFrame(run);
@@ -6499,6 +6781,10 @@
         // an O(songs) pass and used to run on every batch during a scroll.
         const { updateCount = true } = options;
 
+        // A scheduled reconciliation may have a newer sorted model waiting. Apply
+        // it before appending so start/end indices and DOM order cannot diverge.
+        flushSongListReconciliation();
+
         if (!sortedFilteredSongs.length) {
             if (updateCount) {
                 updateSelectedCount();
@@ -6548,20 +6834,46 @@
         });
     }
 
+    function paintSongPlaybackRow(item, isCurrent, isPaused) {
+        if (!item) {
+            return;
+        }
+        if (item.classList) {
+            item.classList.toggle('playing', isCurrent);
+        }
+        const playBtn = item.querySelector ? item.querySelector('.play-btn') : null;
+        if (!playBtn) {
+            return;
+        }
+        if (isCurrent && !isPaused) {
+            playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+        } else {
+            playBtn.textContent = '▶';
+        }
+    }
+
     function refreshVisibleSongPlaybackState() {
         const isPaused = !audioElement || audioElement.paused;
-        songList.querySelectorAll('.song-item[data-song-id]').forEach(item => {
-            const isCurrent = item.dataset.songId === currentPlayingSongId;
-            item.classList.toggle('playing', isCurrent);
-            const playBtn = item.querySelector('.play-btn');
-            if (playBtn) {
-                if (isCurrent && !isPaused) {
-                    playBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
-                } else {
-                    playBtn.textContent = '▶';
-                }
+        if (songList) {
+            // Only the row that was previously marked and the current row can
+            // have changed. A full-list querySelectorAll here made every
+            // playback event O(rendered rows) during a scroll.
+            const affectedIds = new Set();
+            if (lastPlaybackUiSongId) {
+                affectedIds.add(lastPlaybackUiSongId);
             }
-        });
+            if (currentPlayingSongId) {
+                affectedIds.add(currentPlayingSongId);
+            }
+            affectedIds.forEach(songId => {
+                const item = renderedSongItems.get(songId);
+                if (!item || item.parentNode !== songList) {
+                    return;
+                }
+                paintSongPlaybackRow(item, songId === currentPlayingSongId, isPaused);
+            });
+        }
+        lastPlaybackUiSongId = currentPlayingSongId || null;
 
         // Sync player tab play/pause button
         if (playerTabPlayPause) {
@@ -6582,10 +6894,21 @@
     }
 
     function applyFilter(options = {}) {
-        const { preserveScroll = false, minimumRenderCount = SONG_RENDER_BATCH_SIZE } = options;
+        const {
+            preserveScroll = false,
+            minimumRenderCount = SONG_RENDER_BATCH_SIZE,
+            defer = false
+        } = options;
         filteredSongs = filterSongs(getActiveSongs(), getSongFilterState());
         sortedFilteredSongs = sortSongsForDisplay(filteredSongs);
 
+        if (defer) {
+            scheduleSongListReconciliation({ preserveScroll, minimumRenderCount });
+            return;
+        }
+        // An immediate filter/sort/search action supersedes any queued
+        // background reconciliation; its options (like scroll reset) win.
+        pendingSongListReconciliationOptions = null;
         renderSongList({ preserveScroll, minimumRenderCount });
     }
 
@@ -6799,6 +7122,9 @@
 
     function renderSongList(options = {}) {
         const { preserveScroll = false, minimumRenderCount = SONG_RENDER_BATCH_SIZE } = options;
+        // A direct render already uses the latest sorted model; any queued
+        // background render is superseded (including when the list is cleared).
+        pendingSongListReconciliationOptions = null;
         const previousScrollTop = preserveScroll ? songList.scrollTop : 0;
 
         // The old implementation tore the whole list down and re-appended every
